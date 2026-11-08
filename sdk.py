@@ -10,11 +10,27 @@ import os
 import shutil
 import tempfile
 import urllib.request
-import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
+
+try:
+    import defusedxml.ElementTree as ET
+except ImportError:
+    # The fallback parser below rejects all DTD declarations.
+    import xml.etree.ElementTree as ET  # nosec B405
+
+    class _NoDTDTreeBuilder(ET.TreeBuilder):
+        def doctype(self, name, pubid, system):
+            raise ValueError("DTD declarations are forbidden in SDK metadata")
+
+    def _parse_metadata(data: bytes):
+        # Reject DTDs before any entity declarations can be used.
+        parser = ET.XMLParser(target=_NoDTDTreeBuilder())  # nosec B314
+        return ET.fromstring(data, parser=parser)  # nosec B314
+else:
+    _parse_metadata = ET.fromstring
 
 REPO_BASE = "https://dl.google.com/android/repository/"
 REPO_XML = REPO_BASE + "repository2-3.xml"
@@ -120,10 +136,18 @@ def _text(el: ET.Element | None, name: str, default: str = "") -> str:
     return (c.text or "").strip() if c is not None and c.text else default
 
 
+def _require_https(url: str) -> str:
+    if not url.startswith("https://"):
+        raise ValueError("SDK downloads require an https:// URL")
+    return url
+
+
 def fetch_remote(timeout: float = 30) -> tuple[dict[str, RemotePackage], dict[str, str]]:
     """安定版チャンネル（channel-0）の Windows 用パッケージ情報とライセンス文を返す。"""
-    with urllib.request.urlopen(REPO_XML, timeout=timeout) as r:
-        root = ET.fromstring(r.read())
+    url = _require_https(REPO_XML)
+    # Only HTTPS URLs pass the validation above.
+    with urllib.request.urlopen(url, timeout=timeout) as r:  # nosec B310
+        root = _parse_metadata(r.read())
 
     licenses = {el.get("id", ""): (el.text or "").strip() for el in root if _name(el) == "license"}
     packages: dict[str, RemotePackage] = {}
@@ -155,6 +179,7 @@ def fetch_remote(timeout: float = 30) -> tuple[dict[str, RemotePackage], dict[st
 
 def install(pkg: RemotePackage, sdk_root: Path, progress: Callable[[str, int, int], None]) -> Path:
     """パッケージをダウンロード・検証して SDK 内の決まった場所へ展開する。展開先を返す。"""
+    url = _require_https(pkg.url)
     sdk_root.mkdir(parents=True, exist_ok=True)
     if pkg.path == PKG_PLATFORM_TOOLS:
         dest, inner = sdk_root / "platform-tools", "platform-tools"
@@ -165,9 +190,11 @@ def install(pkg: RemotePackage, sdk_root: Path, progress: Callable[[str, int, in
 
     with tempfile.TemporaryDirectory(dir=sdk_root, prefix=".aa-dl-") as tmp:
         zip_path = Path(tmp) / "pkg.zip"
-        sha1 = hashlib.sha1()
+        # Google upstream XML uses SHA-1 for metadata checksums, not signatures.
+        sha1 = hashlib.sha1(usedforsecurity=False)
         done = 0
-        with urllib.request.urlopen(pkg.url, timeout=60) as r, open(zip_path, "wb") as f:
+        # Only HTTPS URLs pass the validation at function entry.
+        with urllib.request.urlopen(url, timeout=60) as r, open(zip_path, "wb") as f:  # nosec B310
             while chunk := r.read(256 * 1024):
                 f.write(chunk)
                 sha1.update(chunk)
