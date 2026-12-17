@@ -188,6 +188,68 @@ class SdkTests(unittest.TestCase):
         self.assertEqual(existing.read_text(), 'original')
         self.assertEqual(list(self.root.glob('.aa-dl-*')), [])
 
+    def test_install_without_checksum_is_refused_before_network(self):
+        package = sdk.RemotePackage(sdk.PKG_PLATFORM_TOOLS, '1', 'https://example.com/pkg.zip', 1, '', '')
+        with patch('sdk.urllib.request.urlopen') as open_url, self.assertRaises(RuntimeError):
+            sdk.install(package, self.root, Mock())
+        open_url.assert_not_called()
+
+    def _install_new_adb(self):
+        data = archive_bytes({'platform-tools/adb.exe': 'new'})
+        package = sdk.RemotePackage(sdk.PKG_PLATFORM_TOOLS, '2', 'https://example.com/pkg.zip', len(data),
+                                    hashlib.sha1(data, usedforsecurity=False).hexdigest(), '')
+        with patch('sdk.urllib.request.urlopen', return_value=io.BytesIO(data)):
+            sdk.install(package, self.root, Mock())
+
+    def _old_platform_tools(self):
+        tools = self.root / 'platform-tools'
+        tools.mkdir()
+        for name in ('adb.exe', 'fastboot.exe'):
+            (tools / name).write_text('old')
+        return tools
+
+    def test_update_replaces_whole_directory(self):
+        tools = self._old_platform_tools()
+        self._install_new_adb()
+        self.assertEqual([p.name for p in tools.iterdir()], ['adb.exe'])
+        self.assertEqual((tools / 'adb.exe').read_text(), 'new')
+        self.assertEqual([p.name for p in self.root.iterdir()], ['platform-tools'])
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows のファイルロックを使う')
+    def test_update_while_file_in_use_keeps_old_files(self):
+        tools = self._old_platform_tools()
+        with open(tools / 'fastboot.exe', 'rb'), self.assertRaises(RuntimeError):
+            self._install_new_adb()
+        self.assertEqual({p.name: p.read_text() for p in tools.iterdir()},
+                         {'adb.exe': 'old', 'fastboot.exe': 'old'})
+
+    def test_failed_swap_restores_old_files(self):
+        tools = self._old_platform_tools()
+        rename = Path.rename
+
+        def fail_for_new(path, target):
+            if path.parent.name == 'x':
+                raise PermissionError('simulated')
+            return rename(path, target)
+        with patch.object(Path, 'rename', fail_for_new), self.assertRaises(PermissionError):
+            self._install_new_adb()
+        self.assertEqual((tools / 'adb.exe').read_text(), 'old')
+
+    def test_packages_to_install(self):
+        adb, dhu = sdk.adb_in(self.root), sdk.dhu_in(self.root)
+        tools = sdk.RemotePackage(sdk.PKG_PLATFORM_TOOLS, '37.0.3', '', 0, '', '')
+        unit = sdk.RemotePackage(sdk.PKG_DHU, '2.0', '', 0, '', '')
+        remote = {tools.path: tools, unit.path: unit}
+        for status, expected in (
+                (sdk.SdkStatus(self.root, None, None, None, None), [tools, unit]),
+                (sdk.SdkStatus(self.root, adb, None, '30.0.0', None), [unit]),
+                (sdk.SdkStatus(self.root, None, dhu, None, '1.0'), [tools]),
+                (sdk.SdkStatus(self.root, adb, dhu, '37.0.3', '2.0.0'), []),
+                (sdk.SdkStatus(self.root, adb, dhu, '30.0.0', '2.0'), [tools]),
+                (sdk.SdkStatus(self.root, Path('path/adb'), dhu, None, '2.0'), [])):
+            with self.subTest(status=status):
+                self.assertEqual(sdk.packages_to_install(status, remote), expected)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1,4 +1,4 @@
-"""Android Auto 車載ナビ エミュレーター（Desktop Head Unit ランチャー）。
+"""車載ナビ エミュレーター（Desktop Head Unit ランチャー。非公式）。
 
 Google 公式の Desktop Head Unit (DHU) を使い、USB 接続したスマホの Android Auto を
 PC 上の「車載ナビ画面」に映す。このアプリは次を GUI で行う。
@@ -26,8 +26,8 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 import sdk
 
-APP_NAME = "Android Auto ヘッドユニット エミュレーター"
-DATA_DIR = Path(os.environ.get("APPDATA") or Path.home()) / "AAHeadUnitEmu"
+APP_NAME = "車載ナビ エミュレーター"
+DATA_DIR = Path(os.environ.get("APPDATA") or Path.home()) / "HeadunitLauncher"
 SETTINGS_FILE = DATA_DIR / "settings.json"
 INI_FILE = DATA_DIR / "headunit.ini"
 LOG_FILE = DATA_DIR / "headunit.log"
@@ -83,7 +83,7 @@ PHONE_HELP = """■ USB アクセサリーモード（既定・実車と同じ�
 ・スマホの機種一覧の表示には USB デバッグが必要ですが、この方式の接続自体には不要です
   （一覧が空でも起動でき、最初に見つかったスマホにつなぎます）。
 
-■ ADB 経由（確実に動く開発用の方式）
+■ ADB 経由（開発用の方式）
 
 1. スマホの「開発者向けオプション」で USB デバッグを ON にする。
 2. Android Auto の設定を開く
@@ -593,6 +593,7 @@ class App(tk.Tk):
                     self.on_dhu_exit(payload)
                 elif kind == "error":
                     self.log("エラー: " + payload, "err")
+                    self.progress.pack_forget()
                     self.set_busy(False)
                 elif kind == "call":
                     fn, args = payload
@@ -665,20 +666,26 @@ class App(tk.Tk):
         missing = [p for p in (sdk.PKG_PLATFORM_TOOLS, sdk.PKG_DHU) if p not in packages]
         if missing:
             raise RuntimeError("リポジトリにパッケージが見つかりません: " + ", ".join(missing))
-        lic_ids = {p.license_id for p in packages.values()}
+        targets = sdk.packages_to_install(self.status, packages)
+        if not targets:
+            self.ui(self.log, "どちらも最新版です。", "ok")
+            self.ui(self.set_busy, False)
+            return
+        lic_ids = {p.license_id for p in targets}
         lic_text = "\n\n".join(licenses.get(i, "") for i in lic_ids)
-        self.ui(self._install_confirm, packages, lic_text)
+        self.ui(self._install_confirm, targets, lic_text)
 
-    def _install_confirm(self, packages: dict, lic_text: str) -> None:
+    def _install_confirm(self, packages: list, lic_text: str) -> None:
         root = self.status.root
         dlg = tk.Toplevel(self, bg=BG)
         dlg.title("Android SDK ライセンス")
         dlg.geometry("720x560")
         dlg.transient(self)
         dlg.grab_set()
-        names = "\n".join(f"・{p.path} {p.revision}（{p.size / 1e6:.1f} MB）" for p in packages.values())
+        names = "\n".join(f"・{p.path} {p.revision}（{p.size / 1e6:.1f} MB）" for p in packages)
         tk.Label(dlg, bg=BG, fg=FG, justify="left", font=("Yu Gothic UI", 10), anchor="w",
-                 text=f"次のパッケージを {root} にインストールします。\n{names}\n\n"
+                 text=f"次のパッケージを {root} にインストールします。\n{names}\n"
+                      "同じ場所に古い版があれば置き換えます（Android Studio と共用の SDK も含みます）。\n\n"
                       "続けるには、以下の Android SDK ライセンスに同意する必要があります。"
                  ).pack(fill="x", padx=12, pady=10)
         box = scrolledtext.ScrolledText(dlg, bg="#0b0f13", fg="#c9d1d9", font=("Consolas", 9), wrap="word")
@@ -701,7 +708,7 @@ class App(tk.Tk):
             self.set_busy(False)
             return
         self.progress.pack(fill="x", pady=(8, 0))
-        self.in_thread(self._install_run, list(packages.values()), root)
+        self.in_thread(self._install_run, packages, root)
 
     def _install_run(self, packages: list, root: Path) -> None:
         # 更新時に adb.exe が使用中だと置き換えられないので、サーバーを止めておく
@@ -979,7 +986,7 @@ class App(tk.Tk):
 
     def send(self, command: str, quiet: bool = False) -> None:
         # DHU のバージョンによって無いコマンド（2.0 の gear / parking_brake など）は送らない
-        parts = [c for c in (p.strip() for p in command.split(";")) if c.split()[0] not in self.unsupported]
+        parts = [c for c in (p.strip() for p in command.split(";")) if c and c.split()[0] not in self.unsupported]
         if not parts:
             return
         command = "; ".join(parts)
@@ -1083,7 +1090,7 @@ class App(tk.Tk):
             self.send(f"mic play {(self.status.dhu.parent / 'voice' / name).as_posix()}")
 
     def screenshot(self) -> None:
-        pics = Path.home() / "Pictures" / "AAHeadUnit"
+        pics = Path.home() / "Pictures" / "HeadunitLauncher"
         pics.mkdir(parents=True, exist_ok=True)
         from datetime import datetime
         path = pics / f"headunit_{datetime.now():%Y%m%d_%H%M%S}.png"

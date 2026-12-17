@@ -9,6 +9,7 @@ import hashlib
 import os
 import shutil
 import tempfile
+import time
 import urllib.request
 import zipfile
 from dataclasses import dataclass
@@ -177,9 +178,53 @@ def fetch_remote(timeout: float = 30) -> tuple[dict[str, RemotePackage], dict[st
     return packages, licenses
 
 
+def _rev_key(rev: str | None) -> tuple[str, ...]:
+    """「2.0」と「2.0.0」を同じ版とみなすための比較用の値。"""
+    parts = (rev or "").split(".")
+    while len(parts) > 1 and parts[-1] == "0":
+        parts.pop()
+    return tuple(parts)
+
+
+def packages_to_install(status: SdkStatus, packages: dict[str, RemotePackage]) -> list[RemotePackage]:
+    """入れる必要のあるパッケージだけを返す。
+
+    足りないものがあれば、足りないものだけ。両方そろっていれば、版が違うものだけ（更新）。
+    PATH で見つかった adb はこの SDK のものではないので、更新の対象にしない。
+    """
+    missing = [path for path, found in ((PKG_PLATFORM_TOOLS, status.adb), (PKG_DHU, status.dhu)) if not found]
+    if missing:
+        return [packages[path] for path in missing]
+    installed = {PKG_DHU: status.dhu_rev}
+    if status.adb == adb_in(status.root):
+        installed[PKG_PLATFORM_TOOLS] = status.adb_rev
+    return [packages[path] for path, rev in installed.items() if _rev_key(rev) != _rev_key(packages[path].revision)]
+
+
+def _replace_dir(src: Path, dest: Path) -> None:
+    """dest を src に置き換える。失敗したら元の dest に戻す。"""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if not dest.exists():
+        src.rename(dest)
+        return
+    old = dest.with_name(f".{dest.name}.old-{time.time_ns()}")
+    try:
+        dest.rename(old)  # 使用中のファイルがあると、何も変えずにここで失敗する
+    except OSError as e:
+        raise RuntimeError(f"{dest} が使用中のため更新できません。adb や Android Studio を終了してやり直してください") from e
+    try:
+        src.rename(dest)
+    except OSError:
+        old.rename(dest)
+        raise
+    shutil.rmtree(old, ignore_errors=True)
+
+
 def install(pkg: RemotePackage, sdk_root: Path, progress: Callable[[str, int, int], None]) -> Path:
     """パッケージをダウンロード・検証して SDK 内の決まった場所へ展開する。展開先を返す。"""
     url = _require_https(pkg.url)
+    if not pkg.sha1:
+        raise RuntimeError(f"{pkg.path}: チェックサムの情報がないため、インストールを中止しました")
     sdk_root.mkdir(parents=True, exist_ok=True)
     if pkg.path == PKG_PLATFORM_TOOLS:
         dest, inner = sdk_root / "platform-tools", "platform-tools"
@@ -188,7 +233,7 @@ def install(pkg: RemotePackage, sdk_root: Path, progress: Callable[[str, int, in
     else:
         raise ValueError(pkg.path)
 
-    with tempfile.TemporaryDirectory(dir=sdk_root, prefix=".aa-dl-") as tmp:
+    with tempfile.TemporaryDirectory(dir=sdk_root, prefix=".aa-dl-", ignore_cleanup_errors=True) as tmp:
         zip_path = Path(tmp) / "pkg.zip"
         # Google upstream XML uses SHA-1 for metadata checksums, not signatures.
         sha1 = hashlib.sha1(usedforsecurity=False)
@@ -200,7 +245,7 @@ def install(pkg: RemotePackage, sdk_root: Path, progress: Callable[[str, int, in
                 sha1.update(chunk)
                 done += len(chunk)
                 progress(pkg.path, done, pkg.size)
-        if pkg.sha1 and sha1.hexdigest() != pkg.sha1:
+        if sha1.hexdigest() != pkg.sha1:
             raise RuntimeError(f"{pkg.path}: チェックサムが一致しません（ダウンロードが壊れています）")
 
         staging = Path(tmp) / "x"
@@ -209,10 +254,7 @@ def install(pkg: RemotePackage, sdk_root: Path, progress: Callable[[str, int, in
         if not src.is_dir():
             raise RuntimeError(f"{pkg.path}: 想定外のアーカイブ構成です")
 
-        if dest.exists():
-            shutil.rmtree(dest)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(src), str(dest))
+        _replace_dir(src, dest)
     return dest
 
 
